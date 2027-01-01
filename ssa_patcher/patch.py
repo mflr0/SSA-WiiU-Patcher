@@ -8,11 +8,18 @@ from pathlib import Path
 
 from ssa_patcher.files import Problem, open_wii, open_wiiu
 from ssa_patcher.language import Patcher
-from ssa_patcher.output import FolderOutput, PackageOutput
+from ssa_patcher.output import FolderOutput, PackageOutput, WuaOutput
 from ssa_patcher.program import PROGRAM, patch_region
 
 CHUNK_SIZE = 1 << 24
 MAX_FILES = 4  # Files patched at the same time, each one can take 300 MB of RAM
+
+# The formats of the result, and the end of its name
+FORMATS = {
+    "wup": " WUP",
+    "wua": ".wua",
+    "folder": "",
+}
 
 # Width, height, and height of the Japanese subtitle (at the bottom)
 PICTURES = {
@@ -63,8 +70,22 @@ def remove_subtitle(name, picture):
     size = width * picture[16] // 8 * subtitle_height
     return picture[:start] + b"\xFF" * size + picture[start + size:]
 
-def make(wiiu, wii, language, folder, key, show_progress):
-    """Create the patched game, as a WUP package if there is a key or as a folder."""
+def open_output(result, path, key, game):
+    if result == "folder":
+        return FolderOutput(path)
+    app = read_app_xml(game)
+    if result == "wua":
+        return WuaOutput(path, app["title_id"], app["title_version"])
+    return PackageOutput(path, key, **app)
+
+def delete(path):
+    if path.is_file():
+        path.unlink()
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+
+def make(wiiu, wii, language, folder, result, key, show_progress):
+    """Create the patched game in one of the FORMATS, the key is only for "wup"."""
     show_progress(0, "Opening the two games")
     game = open_wiiu(wiiu)
     disc = open_wii(wii)
@@ -77,9 +98,7 @@ def make(wiiu, wii, language, folder, key, show_progress):
             total += game.size(name)
 
     folder = Path(folder)
-    game_name = f"Skylanders SSA {language}"
-    if key:
-        game_name += " WUP"
+    game_name = f"Skylanders SSA {language}{FORMATS[result]}"
     game_path = folder / game_name
     if game_path.exists():
         raise Problem(f"{game_path} is there already. Move or delete it first.")
@@ -98,11 +117,8 @@ def make(wiiu, wii, language, folder, key, show_progress):
         raise Problem(f"This Wii disc is not in {language}. It has: {languages}.") from None
 
     temp_path = folder / (game_name + " (unfinished)")
-    shutil.rmtree(temp_path, ignore_errors=True)
-    if key:
-        output = PackageOutput(temp_path, key, **read_app_xml(game))
-    else:
-        output = FolderOutput(temp_path)
+    delete(temp_path)
+    output = open_output(result, temp_path, key, game)
 
     def patch_file(name):
         data = game.read(name)
@@ -139,7 +155,7 @@ def make(wiiu, wii, language, folder, key, show_progress):
     except BaseException:
         pool.shutdown(cancel_futures=True)
         output.close()
-        shutil.rmtree(temp_path, ignore_errors=True)
+        delete(temp_path)
         raise
     pool.shutdown()
     show_progress(1, "Done")

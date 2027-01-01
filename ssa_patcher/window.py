@@ -12,7 +12,11 @@ from ssa_patcher.language import LANGUAGES
 from ssa_patcher.patch import make, read_key
 
 PACKAGE = "Installable package (WUP)"
-FOLDER = "Folder with code, content and meta"
+RESULTS = {
+    PACKAGE: "wup",
+    "Single file for Cemu (.wua)": "wua",
+    "Folder with code, content and meta": "folder",
+}
 
 class Stopped(Exception):
     pass
@@ -74,7 +78,7 @@ class Window:
         self.add_path(0, "Japanese Wii U game", "wiiu", [("File…", self.choose_wiiu_file), ("Folder…", self.choose_wiiu_folder)])
         self.add_path(1, "Your Wii disc (.rvz)", "wii", [("File…", self.choose_wii)])
         self.add_list(2, "Language", "language", list(LANGUAGES))
-        self.add_list(3, "Result", "result", [PACKAGE, FOLDER])
+        self.add_list(3, "Result", "result", list(RESULTS))
         self.key_widgets = self.add_path(4, "Wii U common key", "key", [("otp.bin…", self.choose_key)])
         self.add_path(5, "Save in", "output", [("Folder…", self.choose_output)])
 
@@ -155,7 +159,7 @@ class Window:
         if values["result"] != PACKAGE:
             return None
         if not values["key"]:
-            raise Problem("An installable package needs the Wii U common key: type it, or choose the otp.bin file of your console.\n\nWithout it, choose the folder as the result.")
+            raise Problem("An installable package needs the Wii U common key: type it, or choose the otp.bin file of your console.\n\nWithout it, choose another result.")
         return read_key(values["key"])
 
     def click(self):
@@ -189,7 +193,7 @@ class Window:
 
     def work(self, values, key):
         try:
-            game_path, patcher = make(values["wiiu"], values["wii"], values["language"], values["output"], key, self.show_progress)
+            game_path, patcher = make(values["wiiu"], values["wii"], values["language"], values["output"], RESULTS[values["result"]], key, self.show_progress)
             self.messages.put(("done", 1, str(game_path)))
         except Stopped:
             self.messages.put(("stopped", 0, "Stopped."))

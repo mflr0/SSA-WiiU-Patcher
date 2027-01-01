@@ -1,17 +1,21 @@
 import hashlib
 import os
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import zstandard
 from Crypto.Cipher import AES
 
-from ssa_patcher.files import align
+from ssa_patcher.files import Wua, align
 
 SECTOR_SIZE = 0x8000
 BLOCK_SIZE = 0x10000  # Block of a hashed content: 0x400 bytes of hashes, then the data
 HASHES_SIZE = 0x400
 DATA_SIZE = BLOCK_SIZE - HASHES_SIZE
-MAX_CONTENT_SIZE = 2 << 30  # A file can't be over 4 GB on FAT32
+# Keeps the .app files under 2 GB once the hashes are added. Don't raise it: NUSspli refuses a package with less than
+# 9 contents ("Invalid title.tmd"), and the game makes exactly 9 with this size.
+MAX_CONTENT_SIZE = 1945 << 20
 
 # Content types, both are encrypted
 RAW = 0x2001
@@ -19,6 +23,17 @@ HASHED = 0x2003
 
 def encrypt(key, iv, data):
     return AES.new(key, AES.MODE_CBC, iv).encrypt(data)
+
+def make_tree(names):
+    """Nested dicts for the folders, a file is its full name."""
+    tree = {}
+    for name in names:
+        parts = name.split("/")
+        folder = tree
+        for part in parts[:-1]:
+            folder = folder.setdefault(part, {})
+        folder[parts[-1]] = name
+    return tree
 
 class FolderOutput:
     def __init__(self, folder):
@@ -36,6 +51,102 @@ class FolderOutput:
 
     def close(self):
         pass
+
+class WuaOutput:
+    """Cemu's format, see Wua in files.py for the reading side."""
+
+    def __init__(self, path, title_id, title_version):
+        self.file = open(path, "wb")
+        self.sha256 = hashlib.sha256()
+        self.position = 0
+        self.title = f"{title_id:016x}_v{title_version}"
+        self.files = {}
+        self.data_size = 0
+        self.waiting = bytearray()
+        self.block_sizes = []
+        self.pool = ThreadPoolExecutor()
+
+    def write(self, data):
+        self.file.write(data)
+        self.sha256.update(data)
+        self.position += len(data)
+
+    def add(self, name, chunks, size):
+        self.files[f"{self.title}/{name}"] = (self.data_size, size)
+        self.data_size += size
+        for chunk in chunks:
+            self.waiting += chunk
+            self.write_blocks()
+
+    def write_blocks(self):
+        full_size = len(self.waiting) // Wua.BLOCK_SIZE * Wua.BLOCK_SIZE
+        blocks = [bytes(self.waiting[i:i + Wua.BLOCK_SIZE]) for i in range(0, full_size, Wua.BLOCK_SIZE)]
+        del self.waiting[:full_size]
+        for block in self.pool.map(self.compress, blocks):
+            self.block_sizes.append(len(block))
+            self.write(block)
+
+    def compress(self, block):
+        packed = zstandard.ZstdCompressor(level=6).compress(block)
+        if len(packed) >= len(block):
+            return block
+        return packed
+
+    def finish(self):
+        self.waiting += bytes(align(len(self.waiting), Wua.BLOCK_SIZE) - len(self.waiting))
+        self.write_blocks()
+        sections = [(0, self.position)]
+        self.write(bytes(align(self.position, 8) - self.position))
+
+        names, tree = self.make_file_tree()
+        for data in (self.make_records(), names, tree, b"", b""):  # The last two are for metadata, Cemu has none
+            sections.append((self.position, len(data)))
+            self.write(data)
+
+        # The hash covers the whole file, with zeros in its own place
+        start = b"".join(struct.pack(">QQ", *section) for section in sections)
+        end = struct.pack(">QII", self.position + 144, 0x61BF3A01, 0x169F52D6)
+        self.sha256.update(start + bytes(32) + end)
+        self.file.write(start + self.sha256.digest() + end)
+        self.close()
+
+    def make_records(self):
+        records = b""
+        offset = 0
+        for i in range(0, len(self.block_sizes), 16):
+            sizes = self.block_sizes[i:i + 16]
+            records += struct.pack(f">Q{len(sizes)}H", offset, *[size - 1 for size in sizes]).ljust(40, b"\0")
+            offset += sum(sizes)
+        return records
+
+    def make_file_tree(self):
+        names = bytearray()
+        entries = b""
+        nodes = [("", make_tree(self.files))]
+        for name, node in nodes:  # Grows in the loop: the files of a folder have to follow each other
+            name_at = len(names)
+            name = name.encode()
+            if not name:
+                name_at = 0x7FFFFFFF  # The root has no name
+            elif len(name) < 0x80:
+                names += bytes([len(name)]) + name
+            else:
+                names += bytes([len(name) & 0x7F | 0x80, len(name) >> 7]) + name
+
+            if isinstance(node, str):
+                offset, size = self.files[node]
+                high = (size >> 32) << 16 | offset >> 32
+                entries += struct.pack(">IIII", 1 << 31 | name_at, offset & 0xFFFFFFFF, size & 0xFFFFFFFF, high)
+            else:
+                # Cemu does a binary search in there, so the order matters
+                children = sorted(node.items(), key=lambda child: child[0].encode().lower())
+                entries += struct.pack(">IIII", name_at, len(nodes), len(children), 0)
+                nodes += children
+        return names, entries
+
+    def close(self):
+        self.pool.shutdown()
+        self.file.close()
 
 class RawContent:
     type = RAW
@@ -107,7 +218,7 @@ class HashedContent:
         self.size = len(self.hashes) * BLOCK_SIZE
 
 class PackageOutput:
-    """WUP package. The signatures are empty, so the console needs a custom firmware."""
+    """WUP package. The signatures are not real ones, so the console needs a custom firmware."""
 
     def __init__(self, folder, common_key, title_id, group_id, title_version=0, app_type=0x80000000, os_version=0x000500101000400A):
         self.folder = Path(folder)
@@ -139,15 +250,11 @@ class PackageOutput:
             content_type = HashedContent
             owner = (0, 0x0400, 2)
             flags = 0x0040
-        elif name.endswith(".xml"):
-            kind = "xml"
+        else:
+            # One content for each file of the code folder, and no hashes, like NUSPacker
+            kind = name
             content_type = RawContent
             owner = (0, 0, 1)
-            flags = 0
-        else:
-            kind = name
-            content_type = HashedContent
-            owner = (0, 0, 2)
             flags = 0
 
         content, offset = self.current.get(kind, (None, 0))
@@ -183,14 +290,6 @@ class PackageOutput:
                 content.file.close()
 
     def make_file_table(self):
-        tree = {}
-        for name in self.files:
-            parts = name.split("/")
-            folder = tree
-            for part in parts[:-1]:
-                folder = folder.setdefault(part, {})
-            folder[parts[-1]] = name
-
         entries = [None]
         names = bytearray(b"\0")
 
@@ -209,7 +308,7 @@ class PackageOutput:
                     flags, content = struct.unpack(">HH", entries[index + 1][12:])
                     entries[index] = struct.pack(">IIIHH", (1 << 24) | name_at, parent, len(entries), flags, content)
 
-        add_folder(tree, 0)
+        add_folder(make_tree(self.files), 0)
         entries[0] = struct.pack(">IIIHH", 1 << 24, 0, len(entries), 0, 0)
 
         table_size = 0x20 + 0x20 * len(self.contents) + 0x10 * len(entries) + len(names)
@@ -255,20 +354,21 @@ class PackageOutput:
         return header + groups + records
 
     def make_ticket(self):
+        # Same values as NUSPacker, the signature is random
         ticket = bytearray(0x350)
-        struct.pack_into(">I", ticket, 0, 0x00010004)
+        struct.pack_into(">I256s", ticket, 0, 0x00010004, os.urandom(256))
         ticket[0x140:0x15A] = b"Root-CA00000003-XS0000000c"
         ticket[0x1BC] = 1
         ticket[0x1BF:0x1CF] = encrypt(self.common_key, struct.pack(">Q8x", self.title_id), self.key)
         ticket_id = 0x0005000000000000 | int.from_bytes(os.urandom(6), "big")
         struct.pack_into(">Q", ticket, 0x1D0, ticket_id)
         struct.pack_into(">Q", ticket, 0x1DC, self.title_id)
-        struct.pack_into(">H", ticket, 0x1E6, self.title_version)
+        struct.pack_into(">IIII", ticket, 0x1E4, 0x11, 0, 0, 5)
 
-        # Rights on the contents: a header, a section, and a record with 1024 bits set
+        # Rights on the contents: a header, a section, and a record with a bit for each content
         struct.pack_into(">HHIIHHI", ticket, 0x2A4, 1, 0x14, 0xAC, 0x14, 1, 0x14, 0)
         struct.pack_into(">IIIIHH", ticket, 0x2B8, 0x28, 1, 0x84, 0x84, 3, 0)
-        ticket[0x2D0:0x350] = b"\xFF" * 0x80
+        ticket[0x2D0:0x2D4] = b"\xFF\xFF\xFF\x01"
         return bytes(ticket)
 
     def make_certificates(self):

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import struct
 import sys
@@ -11,10 +12,29 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from package import Package
 from ssa_patcher import patch, pictures, program
-from ssa_patcher.files import Problem
-from ssa_patcher.output import PackageOutput
+from ssa_patcher.files import Problem, Wua
+from ssa_patcher.output import HASHED, RAW, PackageOutput, WuaOutput
 
 KEY = bytes(range(16))
+FILES = {
+    "code/app.xml": b"<app/>",
+    "code/game.rpx": os.urandom(70001),
+    "content/a/b/deep.bin": os.urandom(31),
+    "content/a/empty.bin": b"",
+    "content/big.bin": os.urandom(0xFC00 * 17 + 5),
+    "content/zeros.bin": bytes(0x10000 * 20),
+    "content/a.bin": os.urandom(0xFC00),
+    "content/B.bin": b"b",
+    "content/last.bin": b"x",
+    "content/" + "long" * 40: b"a long name",
+    "meta/meta.xml": b"<menu/>",
+}
+
+def add_files(output):
+    for name, data in FILES.items():
+        chunks = [data[i:i + 5000] for i in range(0, len(data), 5000)]
+        output.add(name, chunks, len(data))
+    output.finish()
 
 class TestPatcher(unittest.TestCase):
     def setUp(self):
@@ -23,26 +43,29 @@ class TestPatcher(unittest.TestCase):
         self.folder = Path(folder.name)
 
     def test_package(self):
-        files = {
-            "code/app.xml": b"<app/>",
-            "code/game.rpx": os.urandom(70001),
-            "content/a/b/deep.bin": os.urandom(31),
-            "content/a/empty.bin": b"",
-            "content/big.bin": os.urandom(0xFC00 * 17 + 5),
-            "content/a.bin": os.urandom(0xFC00),
-            "content/last.bin": b"x",
-            "meta/meta.xml": b"<menu/>",
-        }
-        output = PackageOutput(self.folder / "package", KEY, 0x0005000010ABCDEF, 0x1234)
-        for name, data in files.items():
-            chunks = [data[i:i + 5000] for i in range(0, len(data), 5000)]
-            output.add(name, chunks, len(data))
-        output.finish()
+        add_files(PackageOutput(self.folder / "package", KEY, 0x0005000010ABCDEF, 0x1234))
 
         package = Package(self.folder / "package", KEY)
-        self.assertEqual(set(package.files), set(files))
-        for name in files:
-            self.assertEqual(package.read(name), files[name])
+        self.assertEqual(set(package.files), set(FILES))
+        for name in FILES:
+            self.assertEqual(package.read(name), FILES[name])
+
+        # The table of files, the 2 files of code, content, meta
+        self.assertEqual([content[2] for content in package.contents], [RAW, RAW, RAW, HASHED, HASHED])
+
+    def test_wua(self):
+        path = self.folder / "game.wua"
+        add_files(WuaOutput(path, 0x0005000010ABCDEF, 16))
+
+        wua = Wua(path)
+        self.addCleanup(wua.file.file.close)
+        self.assertEqual(set(wua.names), {f"0005000010abcdef_v16/{name}" for name in FILES})
+        for name in FILES:
+            self.assertEqual(wua.read(f"0005000010abcdef_v16/{name}"), FILES[name])
+
+        data = path.read_bytes()
+        empty_hash = data[:-48] + bytes(32) + data[-16:]
+        self.assertEqual(hashlib.sha256(empty_hash).digest(), data[-48:-16])
 
     def test_program(self):
         # A small program with 4 sections: an empty one, the code, another one, the CRCs

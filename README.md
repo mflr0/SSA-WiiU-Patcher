@@ -22,24 +22,26 @@ You need your own copy of both games, nothing from them is included here.
 Start the program, select both games and a language, then click **Create**. It takes a few minutes and your original
 files are not modified.
 
-There are two output formats:
+There are three output formats:
 
-*   **Installable package (WUP)**: copy the folder to `install` on your SD card and install it with WUP Installer. This
+*   **Installable package (WUP)**: copy the folder to `install` on your SD card and install it with NUSspli. This
     needs the Wii U common key: paste it, or select the `otp.bin` dumped from your console. The key is not provided.
+*   **Single file for Cemu (.wua)**: no key needed.
 *   **Folder with code, content and meta**: no key needed.
 
 It also works from the command line:
 
 ```bash
-ssa-patcher game.wua disc.rvz French output/ --key otp.bin
+ssa-patcher game.wua disc.rvz French output/ --format wup --key otp.bin
 ```
 
-Without `--key`, you get the folder. See `ssa-patcher --help` for the rest.
+`--format` is `wup`, `wua` or `folder`. See `ssa-patcher --help` for the rest.
 
 ### Good to know
 
-*   I haven't tested a package on a real Wii U yet. The patched files work in a PC version of the game. If you try it on
-    your console, open an issue and let me know how it went.
+*   The French package was installed on a real Wii U with NUSspli, under Aroma. If you have a problem on your console,
+    open an issue with the error code.
+*   On a Mac, the Finder adds hidden `._` files on the SD card. They are not part of the package.
 *   The patched game has the same title ID as the Japanese one, so it replaces it. Same thing between two languages.
 *   The electronic manual, a few lines of the credits and some system messages stay in Japanese.
 
